@@ -7,6 +7,8 @@
     GitHub에 app.py + requirements.txt 업로드 -> share.streamlit.io 연결 -> 폰 Chrome '홈 화면에 추가'
 """
 
+import json
+import urllib.request
 from datetime import datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -23,6 +25,8 @@ KRX_CACHE_BASE = (
 )
 # 오늘 캐시가 아직 없으면 최대 10일 전까지 거슬러 올라가며 찾습니다
 KRX_CACHE_LOOKBACK_DAYS = 10
+# 장중 코스피 실시간 지수(네이버 금융). 하루 단위 지수 데이터는 장 마감 후에나 당일 행이 들어옵니다
+NAVER_KOSPI_REALTIME_URL = "https://polling.finance.naver.com/api/realtime/domestic/index/KOSPI"
 UNIVERSE_COLUMNS = ["Code", "Name", "Marcap", "Market", "Sector", "Industry"]
 
 st.set_page_config(
@@ -45,6 +49,34 @@ def is_market_hours_now() -> bool:
     if now.weekday() >= 5:
         return False
     return dtime(9, 0) <= now.time() <= dtime(15, 25)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_kospi_realtime():
+    """장중 코스피 실시간 지수. 실패하면 None을 돌려주고 일별 종가로 대체합니다."""
+    try:
+        req = urllib.request.Request(
+            NAVER_KOSPI_REALTIME_URL,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.naver.com/"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        data = payload["datas"][0]
+        price = float(str(data.get("closePriceRaw") or data.get("closePrice", "")).replace(",", ""))
+        ratio = float(str(data.get("fluctuationsRatioRaw") or data.get("fluctuationsRatio", "0")).replace(",", ""))
+        traded_at = data.get("localTradedAt") or ""
+        traded_date = datetime.fromisoformat(traded_at).astimezone(KST).date() if traded_at else None
+        if price <= 0 or traded_date is None:
+            return None
+        return {
+            "price": price,
+            "change_pct": ratio,
+            "date": traded_date,
+            "time": traded_at[11:16],
+            "status": data.get("marketStatus", ""),
+        }
+    except Exception:
+        return None
 
 
 def _as_codes(df: pd.DataFrame) -> pd.Series:
@@ -216,11 +248,25 @@ def run_scan(universe_limit: int = 150, min_stocks_per_sector: int = 2):
     k_drop_pct = (k_trough / k_peak - 1) * 100 if k_peak else 0.0
     k_rebound_pct = (k_now / k_trough - 1) * 100 if k_trough else 0.0
     k_recovery_pct = (k_now / k_peak) * 100 if k_peak else 0.0
+    now_date = k_recent.index[-1].strftime("%m/%d")
+    kospi_source = "일별 종가"
+
+    # 일별 지수 데이터에 당일 행이 아직 없으면(장중) 네이버 실시간 지수로 대체
+    live = fetch_kospi_realtime()
+    if live and live["date"] > k_recent.index[-1].date():
+        k_now = live["price"]
+        k_today_pct = live["change_pct"]
+        k_3m_pct = (k_now / k_first - 1) * 100 if k_first else 0.0
+        k_rebound_pct = (k_now / k_trough - 1) * 100 if k_trough else 0.0
+        k_recovery_pct = (k_now / k_peak) * 100 if k_peak else 0.0
+        now_date = live["date"].strftime("%m/%d")
+        kospi_source = f"네이버 실시간({live['time']})"
 
     market_info = {
         "peak_date": peak_idx.strftime("%m/%d"),
         "trough_date": trough_idx.strftime("%m/%d"),
-        "now_date": k_recent.index[-1].strftime("%m/%d"),
+        "now_date": now_date,
+        "kospi_source": kospi_source,
         "k_peak": k_peak,
         "k_trough": k_trough,
         "k_now": k_now,
@@ -416,7 +462,10 @@ m1, m2, m3 = st.columns(3)
 m1.metric("코스피 현재가", f"{market_info['k_now']:,.1f}", f"{market_info['now_date']} {market_info['k_today_pct']:+.2f}% (3개월 {market_info['k_3m_pct']:+.1f}%)")
 m2.metric(f"최근 하락폭 ({market_info['peak_date']}→{market_info['trough_date']})", f"{market_info['k_drop_pct']:.2f}%", f"저점대비 +{market_info['k_rebound_pct']:.2f}%")
 m3.metric("코스피 고점 회복률", f"{market_info['k_recovery_pct']:.1f}%")
-
+st.caption(
+    f"※ 코스피 기준: {market_info.get('kospi_source', '일별 종가')}"
+    f" · 종목 목록·시가총액 기준 영업일: {market_info.get('listing_asof') or '오늘(장 마감 후 확정)'}"
+)
 st.subheader("1. 지수보다 강한 차기 주도 섹터 TOP 10")
 st.dataframe(df_sector.head(10), use_container_width=True, hide_index=True)
 
@@ -466,6 +515,4 @@ if selected_stock and selected_stock in price_series_map:
 
 st.subheader("3. 상승 우위 · 눌림목 대장주 TOP 20")
 st.dataframe(df_stocks.head(20), use_container_width=True, hide_index=True)
-if market_info.get("listing_asof"):
-    st.caption(f"※ 종목 목록·시가총액 기준 영업일: {market_info['listing_asof']} (장중 최신 캐시 미생성 시 직전 영업일 기준)")
 st.caption("※ '상승우위(%)'는 과거 60거래일 상대강도·방어력·수급·눌림목 지지선 근접도를 수치화한 참고 지표이며, 미래 수익을 보장하지 않습니다.")
