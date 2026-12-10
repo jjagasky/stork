@@ -1,4 +1,5 @@
 finance-datareader
 pandas
+numpy
 streamlit
 setuptools
