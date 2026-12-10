@@ -716,7 +716,7 @@ def run_swing_scan(
 ):
     """224일선 스윙 교집합 조건에 맞는 종목을 병렬로 훑습니다."""
     started = time.time()
-    info = {"elapsed": 0.0, "error": None, "asof": None, "scanned": 0, "listing_asof": None}
+    info = {"elapsed": 0.0, "error": None, "asof": None, "scanned": 0, "listing_asof": None, "failed": 0}
 
     try:
         universe, listing_asof = load_krx_universe(universe_limit)
@@ -747,22 +747,24 @@ def run_swing_scan(
         try:
             frame = _fetch_daily_ohlcv(code)
         except Exception:
-            return None, None
+            return None, None, True
         if frame is None or frame.empty:
-            return None, None
-        return (name, code, sector, frame), frame.index[-1].date()
+            return None, None, True
+        return (name, code, sector, frame), frame.index[-1].date(), False
 
     with ThreadPoolExecutor(max_workers=SWING_FETCH_WORKERS) as pool:
         fetched = list(pool.map(worker, tasks))
 
+    info["failed"] = int(sum(1 for _, _, failed in fetched if failed))
+
     latest_bar = None
-    for payload, bar_date in fetched:
+    for payload, bar_date, _failed in fetched:
         if bar_date is not None and (latest_bar is None or bar_date > latest_bar):
             latest_bar = bar_date
     if latest_bar is not None:
         info["asof"] = str(latest_bar)
 
-    for payload, bar_date in fetched:
+    for payload, bar_date, _failed in fetched:
         if payload is None:
             continue
         name, code, sector, frame = payload
@@ -981,9 +983,11 @@ else:
 
     asof = swing_info.get("asof") or "-"
     intraday_note = " · 장중이라 당일 봉은 잠정치(예상 거래량 환산)" if swing_info.get("intraday") else ""
+    failed = int(swing_info.get("failed") or 0)
+    failed_note = f" · 수집 실패 {failed}종목" if failed else ""
     st.caption(
-        f"※ 일봉 기준일: {asof}{intraday_note} · 스캔 {swing_info.get('scanned', 0)}종목 · "
-        f"계산 {swing_info.get('elapsed', 0):.0f}초"
+        f"※ 일봉 기준일: {asof}{intraday_note} · 스캔 {swing_info.get('scanned', 0)}종목"
+        f"{failed_note} · 계산 {swing_info.get('elapsed', 0):.0f}초"
     )
 
     if swing_info.get("error"):
